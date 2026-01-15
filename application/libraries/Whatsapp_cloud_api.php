@@ -2,14 +2,23 @@
 defined('BASEPATH') OR exit('No direct script access allowed');
 
 /**
- * WhatsApp Cloud API V2 Library for CodeIgniter 3
+ * WhatsApp Cloud API Library for CodeIgniter 3.x
  *
- * A library to interact with the official WhatsApp Cloud API.
- * Defines methods to send text and media messages.
+ * Provides methods to send text, media, and interactive messages using the official
+ * WhatsApp Business Cloud API (Meta).
  *
- * @package    CodeIgniter
- * @subpackage Libraries
- * @category   Communication
+ * Supported message types:
+ * - Text (with optional URL preview & reply context)
+ * - Media (image, video, audio, document, sticker) - via upload or direct link
+ * - Interactive: Reply Buttons, List Messages, Single Product, Product List
+ *
+ * @package     Libraries
+ * @category    Communication
+ * @author      Hilal Rauf
+ * @copyright   2025-2026
+ * @license     MIT
+ * @link        https://developers.facebook.com/docs/whatsapp/cloud-api
+ * @version     1.0.1
  */
 class Whatsapp_cloud_api
 {
@@ -38,7 +47,7 @@ class Whatsapp_cloud_api
         } else {
             $this->api_token = isset($params['whatsapp_app_cloud_api_token']) ? $params['whatsapp_app_cloud_api_token'] : '';
             $this->phone_number_id = isset($params['whatsapp_app_cloud_api_phone_number_id']) ? $params['whatsapp_app_cloud_api_phone_number_id'] : '';
-            $this->api_version = isset($params['whatsapp_app_cloud_api_version']) ? $params['whatsapp_app_cloud_api_version'] : 'v16.0';
+            $this->api_version = isset($params['whatsapp_app_cloud_api_version']) ? $params['whatsapp_app_cloud_api_version'] : 'v23.0';
         }
 
         // Validate config
@@ -59,7 +68,7 @@ class Whatsapp_cloud_api
      */
     public function send_text_message($to, $message, $preview_url = false)
     {
-        $data = [
+        $payload = [
             'messaging_product' => 'whatsapp',
             'recipient_type' => 'individual',
             'to' => $to,
@@ -70,20 +79,61 @@ class Whatsapp_cloud_api
             ]
         ];
 
-        return $this->_send_request($data);
+        return $this->_send_request($payload);
+    }
+
+    // -------------------------------------------------------------------------
+    //                          MEDIA MESSAGES
+    // -------------------------------------------------------------------------
+
+    /**
+     * Send media message after uploading file to WhatsApp servers
+     *
+     * @param string      $to        Recipient phone number
+     * @param string      $type      Media type: image|video|audio|document|sticker
+     * @param string      $file_path Local filesystem path to media file
+     * @param string      $caption   Optional caption (for image/video/document)
+     * @param string|null $reply_to  Optional message ID to reply to
+     * @return array API response or error
+     */
+    public function send_media($to, $type, $file_path, $caption = '', $reply_to = null)
+    {
+        if (!file_exists($file_path)) {
+            return ['error' => 'File not found'];
+        }
+
+        $media_id = $this->_upload_media($file_path);
+        if (isset($media_id['error']))
+            return $media_id;
+
+        $payload = [
+            'messaging_product' => 'whatsapp',
+            'to' => $to,
+            'type' => $type,
+            $type => ['id' => $media_id]
+        ];
+
+        if ($caption && in_array($type, ['image', 'video', 'document'])) {
+            $payload[$type]['caption'] = $caption;
+        }
+
+        if ($reply_to)
+            $payload['context'] = ['message_id' => $reply_to];
+
+        return $this->_send_request($payload);
     }
 
     /**
-     * Send Media Message (Image, Video, Document, Audio)
-     * 
-     * @param string $to Recipient phone number
-     * @param string $type Media type: 'image', 'video', 'document', 'audio'
-     * @param string $media_identifier Can be a URL (link) or an ID (id)
-     * @param string $caption Optional caption (for image, video, document)
-     * @param string $filename Optional filename (for document)
-     * @return array|bool Response from API or FALSE on failure
+     * Send media message using direct public URL (no upload required)
+     *
+     * @param string      $to                    Recipient phone number
+     * @param string      $type                  Media type: image|video|audio|document|sticker
+     * @param string      $media_identifier      Publicly accessible URL to media
+     * @param string      $caption               Optional caption
+     * @param string|null $reply_to              Optional message ID to reply to
+     * @return array|bool API response or error
      */
-    public function send_media_message($to, $type, $media_identifier, $caption = '', $filename = '')
+    public function send_media_link_message($to, $type, $media_identifier, $caption = '', $filename = '')
     {
         $valid_types = ['image', 'video', 'document', 'audio', 'sticker'];
         if (!in_array($type, $valid_types)) {
@@ -108,7 +158,7 @@ class Whatsapp_cloud_api
             $media_object['filename'] = $filename;
         }
 
-        $data = [
+        $payload = [
             'messaging_product' => 'whatsapp',
             'recipient_type' => 'individual',
             'to' => $to,
@@ -116,7 +166,38 @@ class Whatsapp_cloud_api
             $type => $media_object
         ];
 
-        return $this->_send_request($data);
+        return $this->_send_request($payload);
+    }
+
+    /**
+     * Upload media file to WhatsApp servers and get media ID
+     *
+     * @param string $file_path Path to local media file
+     * @return string|array Media ID on success, error array on failure
+     */
+    private function _upload_media($file_path)
+    {
+        $url = 'https://graph.facebook.com/' . $this->api_version . '/' . $this->phone_number_id . '/media';
+
+        $mime = mime_content_type($file_path);
+
+        $post = [
+            'file' => new CURLFile($file_path, $mime, basename($file_path)),
+            'messaging_product' => 'whatsapp'
+        ];
+
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, [
+            'Authorization: Bearer ' . $this->api_token
+        ]);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $post);
+
+        $response = json_decode(curl_exec($ch), true);
+        curl_close($ch);
+
+        return $response['id'] ?? ['error' => $response['error'] ?? 'Upload failed'];
     }
 
     /**
@@ -148,6 +229,192 @@ class Whatsapp_cloud_api
         }
 
         return $this->_send_request($data);
+    }
+
+    // -------------------------------------------------------------------------
+    //                      INTERACTIVE MESSAGES - BUTTONS
+    // -------------------------------------------------------------------------
+
+    /**
+     * Send interactive message with up to 3 reply buttons
+     *
+     * @param string $to           Recipient phone number
+     * @param string $body_text    Main message text
+     * @param array  $buttons      Array of buttons: [['id' => string, 'title' => string], ...]
+     * @param string $header_text  Optional header text
+     * @param string $footer_text  Optional footer text
+     * @param string|null $reply_to Optional message ID to reply to
+     * @return array API response or error
+     */
+    public function send_reply_buttons($to, $body_text, array $buttons, $header_text = '', $footer_text = '', $reply_to = null)
+    {
+        if (count($buttons) < 1 || count($buttons) > 3) {
+            return ['error' => 'Reply buttons count must be between 1 and 3'];
+        }
+
+        $action_buttons = [];
+        foreach ($buttons as $btn) {
+            $action_buttons[] = [
+                'type' => 'reply',
+                'reply' => [
+                    'id' => $btn['id'],
+                    'title' => mb_substr($btn['title'], 0, 20)
+                ]
+            ];
+        }
+
+        $interactive = [
+            'type' => 'button',
+            'body' => ['text' => $body_text],
+            'action' => ['buttons' => $action_buttons]
+        ];
+
+        if ($header_text)
+            $interactive['header'] = ['type' => 'text', 'text' => $header_text];
+        if ($footer_text)
+            $interactive['footer'] = ['text' => $footer_text];
+
+        $payload = [
+            'messaging_product' => 'whatsapp',
+            'to' => $to,
+            'type' => 'interactive',
+            'interactive' => $interactive
+        ];
+
+        if ($reply_to)
+            $payload['context'] = ['message_id' => $reply_to];
+
+        return $this->_send_request($payload);
+    }
+
+    // -------------------------------------------------------------------------
+    //                     INTERACTIVE MESSAGES - LIST
+    // -------------------------------------------------------------------------
+
+    /**
+     * Send interactive list message (menu with sections)
+     *
+     * @param string $to           Recipient phone number
+     * @param string $body_text    Main message text
+     * @param string $button_text  Text on the list button
+     * @param array  $sections     Array of sections with rows
+     * @param string $header_text  Optional header
+     * @param string $footer_text  Optional footer
+     * @param string|null $reply_to Optional reply context
+     * @return array
+     */
+    public function send_list_message($to, $body_text, $button_text, array $sections, $header_text = '', $footer_text = '', $reply_to = null)
+    {
+        $interactive = [
+            'type' => 'list',
+            'body' => ['text' => $body_text],
+            'action' => [
+                'button' => $button_text,
+                'sections' => $sections
+            ]
+        ];
+
+        if ($header_text)
+            $interactive['header'] = ['type' => 'text', 'text' => $header_text];
+        if ($footer_text)
+            $interactive['footer'] = ['text' => $footer_text];
+
+        $payload = [
+            'messaging_product' => 'whatsapp',
+            'to' => $to,
+            'type' => 'interactive',
+            'interactive' => $interactive
+        ];
+
+        if ($reply_to)
+            $payload['context'] = ['message_id' => $reply_to];
+
+        return $this->_send_request($payload);
+    }
+
+    // -------------------------------------------------------------------------
+    //                   INTERACTIVE MESSAGES - PRODUCTS
+    // -------------------------------------------------------------------------
+
+    /**
+     * Send single product interactive message
+     *
+     * @param string      $to                Recipient phone number
+     * @param string      $catalog_id        Catalog ID from WhatsApp Business Manager
+     * @param string      $product_retailer_id Product retailer ID
+     * @param string      $body_text         Optional body text
+     * @param string      $footer_text       Optional footer text
+     * @param string|null $reply_to          Optional reply context
+     * @return array
+     */
+    public function send_single_product($to, $catalog_id, $product_retailer_id, $body_text = '', $footer_text = '', $reply_to = null)
+    {
+        $interactive = [
+            'type' => 'product',
+            'action' => [
+                'catalog_id' => $catalog_id,
+                'product_retailer_id' => $product_retailer_id
+            ]
+        ];
+
+        if ($body_text)
+            $interactive['body'] = ['text' => $body_text];
+        if ($footer_text)
+            $interactive['footer'] = ['text' => $footer_text];
+
+        $payload = [
+            'messaging_product' => 'whatsapp',
+            'to' => $to,
+            'type' => 'interactive',
+            'interactive' => $interactive
+        ];
+
+        if ($reply_to)
+            $payload['context'] = ['message_id' => $reply_to];
+
+        return $this->_send_request($payload);
+    }
+
+    /**
+     * Send multi-product list interactive message
+     *
+     * @param string      $to           Recipient phone number
+     * @param string      $catalog_id   Catalog ID
+     * @param array       $sections     Sections with product items
+     * @param string      $header_text  Optional header
+     * @param string      $body_text    Optional body
+     * @param string      $footer_text  Optional footer
+     * @param string|null $reply_to     Optional reply context
+     * @return array
+     */
+    public function send_product_list($to, $catalog_id, array $sections, $header_text = '', $body_text = '', $footer_text = '', $reply_to = null)
+    {
+        $interactive = [
+            'type' => 'product_list',
+            'action' => [
+                'catalog_id' => $catalog_id,
+                'sections' => $sections
+            ]
+        ];
+
+        if ($header_text)
+            $interactive['header'] = ['type' => 'text', 'text' => $header_text];
+        if ($body_text)
+            $interactive['body'] = ['text' => $body_text];
+        if ($footer_text)
+            $interactive['footer'] = ['text' => $footer_text];
+
+        $payload = [
+            'messaging_product' => 'whatsapp',
+            'to' => $to,
+            'type' => 'interactive',
+            'interactive' => $interactive
+        ];
+
+        if ($reply_to)
+            $payload['context'] = ['message_id' => $reply_to];
+
+        return $this->_send_request($payload);
     }
 
     /**
